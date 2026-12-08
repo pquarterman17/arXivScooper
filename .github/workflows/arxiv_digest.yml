@@ -10,6 +10,14 @@ on:
     # The off-round minute (04:23, not 04:00) avoids GitHub's top-of-hour
     # scheduler pile-up, which is what dragged the old :00 cron to ~13:00.
     - cron: '23 4 * * *'
+    # Backup slots. GitHub's scheduler is best-effort: from Oct–Dec 2026 the
+    # 04:23 slot actually fired 5–24 h late (09:00 → 15:40 UTC, plus skipped
+    # days), so the email landed mid-morning or not at all. Whichever slot
+    # (or external dispatch) fires first after 02:00 UTC delivers; the
+    # "already delivered" guard below turns every later one into a no-op.
+    - cron: '47 6 * * *'
+    - cron: '13 9 * * *'
+    - cron: '37 10 * * *'
   workflow_dispatch:
     inputs:
       days_back:
@@ -28,6 +36,17 @@ on:
         required: false
         default: ''
         type: string
+      skip_if_sent:
+        description: 'Skip if this cycle''s digest already went out (set by the external scheduler)'
+        required: false
+        default: false
+        type: boolean
+
+# Serialize overlapping runs so a second one always sees the first's
+# delivery marker instead of racing it.
+concurrency:
+  group: arxiv-digest
+  cancel-in-progress: false
 
 permissions:
   contents: read  # Digests are artifacts; dedup state lives in actions/cache
@@ -38,7 +57,36 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # One delivery per arXiv announcement cycle. The cycle "day" is the UTC
+      # date of (now - 2h): announcements reach the API ~00:00–01:00 UTC, so a
+      # straggler from yesterday's slot firing just after midnight still
+      # counts as yesterday and is skipped. Applies to scheduled runs and to
+      # dispatches with skip_if_sent=true; a plain manual run always sends.
+      - name: Compute delivery cycle
+        id: day
+        run: |
+          echo "key=digest-delivered-$(date -u -d '2 hours ago' +%F)" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event.inputs.skip_if_sent }}" = "true" ]; then
+            echo "guard=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "guard=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check for an earlier delivery this cycle
+        id: delivered
+        if: steps.day.outputs.guard == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: .digest-delivered
+          key: ${{ steps.day.outputs.key }}
+          lookup-only: true
+
+      - name: Already delivered, skipping
+        if: steps.delivered.outputs.cache-hit == 'true'
+        run: echo "::notice::Digest for ${{ steps.day.outputs.key }} already went out; nothing to do."
+
       - name: Checkout repository
+        if: steps.delivered.outputs.cache-hit != 'true'
         uses: actions/checkout@v7
 
       # Cross-run dedup state (sent arXiv IDs). The unique run_id primary key
@@ -48,6 +96,7 @@ jobs:
       # concerns. If the cache is evicted (7-day idle) the worst case is one
       # digest with repeats — never missed papers.
       - name: Restore digest dedup state
+        if: steps.delivered.outputs.cache-hit != 'true'
         uses: actions/cache@v6
         with:
           path: data/digest_state.json
@@ -56,6 +105,7 @@ jobs:
             digest-state-
 
       - name: Validate required secrets
+        if: steps.delivered.outputs.cache-hit != 'true'
         id: validate-secrets
         env:
           SCQ_EMAIL_FROM: ${{ secrets.SCQ_EMAIL_FROM }}
@@ -75,11 +125,13 @@ jobs:
           echo "All required secrets are present."
 
       - name: Set up Python
+        if: steps.delivered.outputs.cache-hit != 'true'
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
       - name: Install dependencies
+        if: steps.delivered.outputs.cache-hit != 'true'
         # Install scq (with feedparser, jsonschema, tomli backport) so the
         # digest script can read recipients from data/user_config/digest.json
         # via scq.config.user.load_config. Falls back to the SCQ_EMAIL_TO
@@ -87,6 +139,7 @@ jobs:
         run: pip install .
 
       - name: Run arXiv digest
+        if: steps.delivered.outputs.cache-hit != 'true'
         id: run-digest
         env:
           SCQ_EMAIL_FROM: ${{ secrets.SCQ_EMAIL_FROM }}
@@ -131,6 +184,7 @@ jobs:
       # Locally-generated digests go to `paths().digests_dir`, which the
       # user's `data/user_config/paths.toml` can point at OneDrive.
       - name: Upload digest as artifact
+        if: steps.delivered.outputs.cache-hit != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: digest-${{ github.run_id }}
@@ -140,6 +194,17 @@ jobs:
       # No explicit save step needed: actions/cache automatically saves the
       # path at job end under the primary key (digest-state-<run_id>), which
       # is always new, so each successful run snapshots the updated state.
+
+      - name: Mark this cycle delivered
+        if: steps.delivered.outputs.cache-hit != 'true' && steps.day.outputs.guard == 'true'
+        run: date -u +%FT%TZ > .digest-delivered
+
+      - name: Save delivery marker
+        if: steps.delivered.outputs.cache-hit != 'true' && steps.day.outputs.guard == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .digest-delivered
+          key: ${{ steps.day.outputs.key }}
 
       - name: Open or update failure issue
         if: failure()
