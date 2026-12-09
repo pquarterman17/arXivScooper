@@ -23,6 +23,7 @@ import json
 import os
 import re
 import smtplib
+import time
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from html import escape as _esc
@@ -295,18 +296,42 @@ def _deliver(recipients, subject, plain, body_html):
         msg.attach(MIMEText(plain, "plain"))
         msg.attach(MIMEText(body_html, "html"))
 
+        if _send_with_retry(msg, recipient["email"]):
+            sent_count += 1
+
+    return sent_count > 0
+
+
+# Gmail SMTP blips (connection reset, 421 "try again later", timeouts) are
+# transient: a single failed connect used to fail the whole day's digest.
+# Retry with backoff; a rejected password is permanent, so fail fast on it.
+SMTP_ATTEMPTS = 4
+SMTP_BACKOFF_S = (10, 30, 60)
+
+
+def _send_with_retry(msg, address, *, attempts=None, sleep=time.sleep):
+    """Send ``msg`` over Gmail SMTP, retrying transient failures. True on success."""
+    attempts = attempts or SMTP_ATTEMPTS
+    for attempt in range(1, attempts + 1):
         try:
             # 30s socket timeout — without this, smtplib defaults to None
             # (block forever), which is a hang risk if Gmail is slow.
             with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
                 server.login(EMAIL_FROM, EMAIL_APP_PASSWORD)
                 server.send_message(msg)
-            print(f"  Email sent to {recipient['email']}")
-            sent_count += 1
-        except Exception as e:
-            print(f"  Email to {recipient['email']} failed: {e}")
-
-    return sent_count > 0
+            print(f"  Email sent to {address}")
+            return True
+        except smtplib.SMTPAuthenticationError as e:
+            print(f"  Email to {address} failed (login rejected, not retrying): {e}")
+            return False
+        except Exception as e:  # noqa: BLE001 — any other SMTP/socket error is worth a retry
+            if attempt == attempts:
+                print(f"  Email to {address} failed after {attempts} attempts: {e}")
+                return False
+            wait = SMTP_BACKOFF_S[min(attempt - 1, len(SMTP_BACKOFF_S) - 1)]
+            print(f"  Email to {address} failed ({e}); retrying in {wait}s ({attempt}/{attempts})")
+            sleep(wait)
+    return False
 
 
 # Public alias — keeps the historical name available without the leading
