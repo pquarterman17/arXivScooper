@@ -683,3 +683,65 @@ def test_email_lists_up_to_email_max_papers(monkeypatch):
     assert email_mod.EMAIL_MAX_PAPERS == 30
     assert "Paper 29" in sent[0]
     assert "Paper 30" not in sent[0]
+
+
+# ─── SMTP retry ─────────────────────────────────────────────────────────
+
+
+class _FakeSMTP:
+    """Stand-in for smtplib.SMTP_SSL that fails a scripted number of times."""
+
+    def __init__(self, errors):
+        self.errors = list(errors)
+        self.connects = 0
+
+    def __call__(self, *args, **kwargs):
+        self.connects += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def login(self, *a):
+        pass
+
+    def send_message(self, msg):
+        pass
+
+
+def test_send_retries_transient_smtp_errors(monkeypatch):
+    import smtplib
+
+    from scq.arxiv import email as em
+
+    fake = _FakeSMTP([ConnectionResetError("reset"), smtplib.SMTPServerDisconnected("gone")])
+    monkeypatch.setattr(em.smtplib, "SMTP_SSL", fake)
+    sleeps = []
+    assert em._send_with_retry("msg", "a@b.c", sleep=sleeps.append) is True
+    assert fake.connects == 3
+    assert sleeps == [10, 30]
+
+
+def test_send_gives_up_after_max_attempts(monkeypatch):
+    from scq.arxiv import email as em
+
+    fake = _FakeSMTP([TimeoutError("t")] * 10)
+    monkeypatch.setattr(em.smtplib, "SMTP_SSL", fake)
+    assert em._send_with_retry("msg", "a@b.c", attempts=3, sleep=lambda s: None) is False
+    assert fake.connects == 3
+
+
+def test_send_does_not_retry_rejected_password(monkeypatch):
+    import smtplib
+
+    from scq.arxiv import email as em
+
+    fake = _FakeSMTP([smtplib.SMTPAuthenticationError(535, b"bad creds")] * 5)
+    monkeypatch.setattr(em.smtplib, "SMTP_SSL", fake)
+    assert em._send_with_retry("msg", "a@b.c", sleep=lambda s: None) is False
+    assert fake.connects == 1
